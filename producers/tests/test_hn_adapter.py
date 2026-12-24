@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+from rat_producers.schema import check, load_validator
+
 ADAPTER = Path(__file__).resolve().parents[2] / "plugins" / "hn" / "adapter.py"
 spec = importlib.util.spec_from_file_location("hn_adapter", ADAPTER)
 hn = importlib.util.module_from_spec(spec)
@@ -39,3 +41,12 @@ def test_poll_filters_since_ms():
     with patch.object(hn.urllib.request, "urlopen", fake_urlopen):
         assert hn.poll(since_ms=1725200000000) == []
         assert hn.poll(since_ms=1725100000000)  # older cursor: still new
+
+
+def test_text_posts_without_a_url_pass_the_schema():
+    ask = {"id": 1, "type": "story", "time": 1725200000, "title": "Ask HN: $AAPL?", "score": 3}
+    with patch.object(hn.urllib.request, "urlopen", fake_urlopen), patch.dict(story, ask):
+        del story["url"]
+        [env] = hn.poll()
+    assert env["payload"]["url"] is None
+    assert check(env, load_validator(ADAPTER.parent)) == []
