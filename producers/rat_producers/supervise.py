@@ -15,8 +15,6 @@ import subprocess
 import time
 from pathlib import Path
 
-EVENT_TOPIC = re.compile(r"^events\.(?!.*\.dlq$)")
-
 # piece -> unit, per broker backend. Order is start order; stop is reversed.
 PIECES = {
     "iggy": {"broker": "rat-iggy.service",
@@ -29,6 +27,8 @@ PIECES = {
               "engine": "rat-spark.service"},
 }
 WATCHDOG = "rat-health.timer"
+# Longest gap between two health runs that still counts as watching the same wait.
+MAX_WATCH_GAP_S = 600
 
 
 def env_file() -> Path:
@@ -73,15 +73,64 @@ def _systemctl(*args, run=subprocess.run):
 
 
 def unit_state(unit, run=subprocess.run) -> str:
-    """active / inactive / failed / activating / not-installed / unknown."""
+    """active / inactive / failed / activating / crash-looping / not-installed
+    / unknown."""
     try:
-        shown = _systemctl("show", unit, "--property=LoadState,ActiveState", run=run)
+        shown = _systemctl("show", unit, "--property=LoadState,ActiveState,SubState", run=run)
     except OSError:
         return "unknown"
     props = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
     if props.get("LoadState") == "not-found":
         return "not-installed"
+    if props.get("SubState", "").startswith("auto-restart"):
+        # ActiveState says "activating", but the process just died and systemd
+        # is waiting out RestartSec before the next attempt.
+        return "crash-looping"
     return props.get("ActiveState") or "unknown"
+
+
+# -- holds: pieces stopped on purpose -----------------------------------------
+# A file of its own: a health run that is already under way rewrites its state
+# file when it ends, which would lose a hold written in the meantime.
+
+def _hold_path() -> Path:
+    return State().path.with_name("held.json")
+
+
+def held() -> set:
+    """Pieces `rat down <piece>` stopped, which the watchdog must leave alone."""
+    try:
+        data = json.loads(_hold_path().read_text())
+    except (OSError, ValueError):
+        return set()
+    return {n for n in data if isinstance(n, str)} if isinstance(data, list) else set()
+
+
+def _set_held(names):
+    if names == held():
+        return
+    path = _hold_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(sorted(names)))
+    os.replace(tmp, path)
+
+
+def respect_holds(checks) -> list:
+    """Turn the failures of deliberately stopped pieces into warnings that
+    --fix does not act on. A held piece that is active again was started some
+    other way, so its hold is over."""
+    holding = held()
+    running = {c["name"].removeprefix("service:") for c in checks
+               if c["name"].startswith("service:") and c["status"] == "ok"}
+    if holding & running:
+        holding -= running
+        _set_held(holding)
+    for c in checks:
+        if c["piece"] in holding:
+            c["detail"] += f" (stopped by `rat down {c['piece']}`)"
+            c["status"], c["piece"] = "warn", None
+    return checks
 
 
 def control(action, backend, only=None, run=subprocess.run, out=print) -> int:
@@ -99,6 +148,9 @@ def control(action, backend, only=None, run=subprocess.run, out=print) -> int:
         out(f"run: ./deploy/install.sh --broker {backend}")
         return 1
     verb = {"up": "start", "down": "stop", "restart": "restart"}[action]
+    # One piece down: the watchdog keeps running for the others, so tell it.
+    # The whole stack down stops the watchdog itself, below.
+    _set_held(held() | set(names) if only and action == "down" else held() - set(names))
     failed = 0
     for name in names:
         result = _systemctl(verb, table[name], run=run)
@@ -203,19 +255,33 @@ def find_checkpoint(checkpoint_dir):
     return None
 
 
+def engine_reads(topic) -> bool:
+    """The engine's own topic selection: same variables, same defaults."""
+    include = os.environ.get("RAT_IGGY_TOPIC_PATTERN", r"events\..*")
+    exclude = os.environ.get("RAT_IGGY_TOPIC_EXCLUDE", r"\.dlq$")
+    return (re.fullmatch(include, topic) is not None
+            and not (exclude and re.search(exclude, topic)))
+
+
 def engine_lag(client, offsets):
-    """Messages the broker holds past the engine's committed offsets."""
-    lag = 0
+    """(lag, ahead): messages the broker holds past the engine's committed
+    offsets, and the partitions whose committed offset is past the broker's
+    newest message. The latter only happens when the broker lost its data; the
+    engine then skips everything until the offsets catch up."""
+    lag, ahead = 0, []
     for topic in client.topics():
-        if not EVENT_TOPIC.match(topic):
+        if not engine_reads(topic):
             continue
         known = offsets.get(topic) or {}
         for part in (client.get_topic(topic) or {}).get("partitions") or []:
             if not part.get("messages_count"):
                 continue
             end = int(part.get("current_offset") or 0) + 1
-            lag += max(0, end - int(known.get(str(part["id"]), 0)))
-    return lag
+            behind = end - int(known.get(str(part["id"]), 0))
+            lag += max(0, behind)
+            if behind < 0:
+                ahead.append(f"{topic}/{part['id']}")
+    return lag, ahead
 
 
 def check_units(backend, run=subprocess.run):
@@ -228,6 +294,10 @@ def check_units(backend, run=subprocess.run):
             out.append(_check(f"service:{name}", "warn",
                               f"{unit} not installed (./deploy/install.sh); "
                               "nothing restarts this piece if it stops"))
+        elif state == "crash-looping":
+            # no piece: systemd is already restarting it, and that is not helping
+            out.append(_check(f"service:{name}", "fail",
+                              f"{unit} keeps exiting; see: rat logs {name}"))
         elif state in ("activating", "reloading", "deactivating"):
             out.append(_check(f"service:{name}", "warn", f"{unit} {state}"))
         else:
@@ -235,10 +305,21 @@ def check_units(backend, run=subprocess.run):
     return out
 
 
-def check_engine(client, checkpoint_dir, now_ms, stall_s):
-    """The engine rewrites its checkpoint only when it commits a batch, so an
-    old checkpoint is fine when idle and a stall when the broker holds input
-    it has not read."""
+def _waited_s(memory, batch, now_ms) -> float:
+    """How long input has been waiting without a commit, across health runs."""
+    seen_ms = memory.get("seen_ms", 0)
+    if (memory.get("batch") != batch or "since_ms" not in memory
+            or now_ms - seen_ms > MAX_WATCH_GAP_S * 1000):
+        memory.update(batch=batch, since_ms=now_ms)
+    memory["seen_ms"] = now_ms
+    return (now_ms - memory["since_ms"]) / 1000
+
+
+def check_engine(client, checkpoint_dir, now_ms, stall_s, memory):
+    """The engine is stuck when input keeps waiting and no batch is committed.
+    The checkpoint's age alone cannot tell: it is just as old after a quiet
+    spell, and then the first new message is unread for a moment. `memory` (a
+    dict kept between health runs) records since when input has been waiting."""
     path = find_checkpoint(checkpoint_dir)
     if path is None:
         return _check("engine:progress", "warn",
@@ -258,12 +339,21 @@ def check_engine(client, checkpoint_dir, now_ms, stall_s):
     if offsets is None:
         return _check("engine:progress", "ok", f"batch {extra['batch']} (not an Iggy input)",
                       **extra)
-    lag = engine_lag(client, offsets)
+    lag, ahead = engine_lag(client, offsets)
     extra["lag"] = lag
-    if lag and age_s > stall_s:
+    if ahead:
+        # no piece: a restart resumes from the same offsets
         return _check("engine:progress", "fail",
-                      f"{lag} messages unread and no commit for {round(age_s)}s",
-                      piece="engine", **extra)
+                      f"checkpoint is past the end of {', '.join(ahead)}: the broker lost its "
+                      "data, and new events are skipped until the offsets catch up", **extra)
+    if not lag:
+        memory.clear()
+    else:
+        waited_s = _waited_s(memory, extra["batch"], now_ms)
+        if waited_s > stall_s:
+            return _check("engine:progress", "fail",
+                          f"{lag} messages unread and no commit for {round(waited_s)}s",
+                          piece="engine", **extra)
     return _check("engine:progress", "ok",
                   f"batch {extra['batch']}, lag {lag}, last commit {round(age_s)}s ago", **extra)
 

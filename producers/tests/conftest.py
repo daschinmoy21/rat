@@ -11,3 +11,4 @@ def isolated_rat_env(tmp_path, monkeypatch):
     monkeypatch.setenv("RAT_BROKER", "kafka")
     monkeypatch.setenv("RAT_HEALTH_STATE", str(tmp_path / "health-state.json"))
     monkeypatch.setenv("RAT_HEARTBEAT", str(tmp_path / "heartbeat.json"))
+    monkeypatch.setattr("rat_producers.cli.BROKER_RETRY_S", 0)

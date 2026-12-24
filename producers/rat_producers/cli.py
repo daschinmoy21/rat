@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 from rat_producers import iggy, plugin_tools, supervise
@@ -445,6 +446,9 @@ def provision_topics(app, wait_s=0):
     return 0
 
 
+BROKER_RETRY_S = 3
+
+
 def health_data(app, fix=False, run=None) -> dict:
     """Every check `rat health` makes, and with fix=True the restarts taken."""
     run = run or subprocess.run
@@ -455,6 +459,11 @@ def health_data(app, fix=False, run=None) -> dict:
     checks = supervise.check_units(be, run=run)
 
     up = _broker_up()
+    if not up:
+        # Restarting the broker costs events (producers spool while it is
+        # away), so one lost ping is not enough.
+        time.sleep(BROKER_RETRY_S)
+        up = _broker_up()
     checks.append(supervise._check(
         "broker:reachable", "ok" if up else "fail",
         f"{_broker_label()} {'up' if up else 'DOWN'}", piece=None if up else "broker"))
@@ -466,7 +475,8 @@ def health_data(app, fix=False, run=None) -> dict:
         try:
             checks.append(supervise.check_engine(
                 _iggy_client(), checkpoint_dir, now_ms,
-                float(os.environ.get("RAT_HEALTH_ENGINE_STALL_S", "120"))))
+                float(os.environ.get("RAT_HEALTH_ENGINE_STALL_S", "120")),
+                state.data.setdefault("engine_wait", {})))
         except Exception as err:
             checks.append(supervise._check("engine:progress", "warn", f"could not check: {err}"))
 
@@ -491,6 +501,7 @@ def health_data(app, fix=False, run=None) -> dict:
         checks.append(supervise._check(
             f"plugin:{Path(failure['path']).name}", "warn", f"not loaded: {failure['error']}"))
 
+    supervise.respect_holds(checks)
     actions = supervise.fix(checks, be, state, now, run=run) if fix else []
     state.save()
     return {"status": supervise.overall(checks), "backend": be, "checks": checks,
@@ -633,7 +644,13 @@ def main(argv=None):
     elif args.cmd == "status":
         print_status(app, as_json=args.json)
     elif args.cmd == "health":
-        return print_health(app, as_json=args.json, fix=args.fix)
+        try:
+            return print_health(app, as_json=args.json, fix=args.fix)
+        except Exception:
+            # 1 means "a check failed", which rat-health.service accepts. A
+            # watchdog that cannot check anything must show up as failed.
+            traceback.print_exc()
+            return 3
     elif args.cmd == "topics":
         return provision_topics(app, wait_s=args.wait)
     elif args.cmd == "dlq":

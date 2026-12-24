@@ -159,19 +159,89 @@ def test_engine_is_stuck_only_when_input_waits_and_commits_stopped(tmp_path):
     now_ms = time.time() * 1000
     caught_up = {"events.hn": {"0": 10, "1": 4}}
     behind = {"events.hn": {"0": 10, "1": 1}}
+    memory = {}
 
-    idle = supervise.check_engine(broker, _checkpoint(tmp_path, caught_up, 3600), now_ms, 120)
+    def at(minutes, offsets, age_s=3600):
+        return supervise.check_engine(broker, _checkpoint(tmp_path, offsets, age_s),
+                                      now_ms + minutes * 60_000, 120, memory)
+
+    idle = at(0, caught_up)
     assert (idle["status"], idle["lag"]) == ("ok", 0), "an idle engine has an old checkpoint"
-    busy = supervise.check_engine(broker, _checkpoint(tmp_path, behind, 5), now_ms, 120)
-    assert (busy["status"], busy["lag"]) == ("ok", 3)
-    stuck = supervise.check_engine(broker, _checkpoint(tmp_path, behind, 600), now_ms, 120)
+    # the first message after a quiet hour is unread for a moment: not a stall
+    assert (at(1, behind)["status"], at(2, behind)["status"]) == ("ok", "ok")
+    assert at(3, caught_up)["status"] == "ok" and memory == {}
+    # the same input still waiting minutes later is
+    assert [at(m, behind)["status"] for m in (4, 5, 6)] == ["ok"] * 3
+    stuck = at(7, behind)
     assert (stuck["status"], stuck["piece"], stuck["lag"]) == ("fail", "engine", 3)
+    assert "no commit for 180s" in stuck["detail"]
     assert (stuck["late_dropped"], stuck["rejected"], stuck["batch"]) == (5, 2, 9)
+    # a wait nobody watched (watchdog off for an hour) starts over
+    assert at(67, behind)["status"] == "ok"
     # a topic the engine has never read counts in full; DLQ and foreign topics never
-    fresh_topic = supervise.check_engine(broker, _checkpoint(tmp_path, {}, 600), now_ms, 120)
-    assert fresh_topic["lag"] == 14
-    missing = supervise.check_engine(broker, tmp_path / "nowhere", now_ms, 120)
+    assert at(68, {})["lag"] == 14
+    missing = supervise.check_engine(broker, tmp_path / "nowhere", now_ms, 120, {})
     assert missing["status"] == "warn"
+
+
+def test_an_engine_that_commits_while_behind_is_not_stuck(tmp_path):
+    broker = FakeBroker({"events.hn": {0: 1000}})
+    memory = {}
+    for minute in range(10):
+        checkpoints = _checkpoint(tmp_path, {"events.hn": {"0": minute}}, 5)
+        path = checkpoints / "rat-rs" / "checkpoint.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "batch_id": minute}))
+        check = supervise.check_engine(broker, checkpoints, minute * 60_000, 120, memory)
+        assert check["status"] == "ok" and check["lag"] == 1000 - minute
+
+
+def test_a_checkpoint_past_the_brokers_end_is_reported_not_restarted(tmp_path):
+    broker = FakeBroker({"events.hn": {0: 5, 1: 0}})
+    check = supervise.check_engine(
+        broker, _checkpoint(tmp_path, {"events.hn": {"0": 90, "1": 70}}, 5), 0, 120, {})
+    # partition 1 is merely empty, as after retention
+    assert (check["status"], check["piece"]) == ("fail", None)
+    assert "past the end of events.hn/0:" in check["detail"]
+
+
+def test_lag_counts_only_topics_the_engine_is_configured_to_read(monkeypatch):
+    broker = FakeBroker({"events.hn": {0: 3}, "events.rss": {0: 5}, "events.hn.dlq": {0: 9}})
+    assert supervise.engine_lag(broker, {}) == (8, [])
+    monkeypatch.setenv("RAT_IGGY_TOPIC_PATTERN", r"events\.hn")
+    assert supervise.engine_lag(broker, {}) == (3, [])
+    monkeypatch.setenv("RAT_IGGY_TOPIC_PATTERN", r"events\..*")
+    monkeypatch.setenv("RAT_IGGY_TOPIC_EXCLUDE", "")
+    assert supervise.engine_lag(broker, {}) == (17, [])
+
+
+def test_a_crash_looping_unit_fails_without_another_restart():
+    def systemd(cmd, **_):
+        return subprocess.CompletedProcess(
+            cmd, 0, "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\n", "")
+
+    checks = supervise.check_units("iggy", run=systemd)
+    assert {(c["status"], c["piece"]) for c in checks} == {("fail", None)}
+
+
+def test_a_piece_taken_down_stays_down_until_it_is_started_again():
+    systemd = FakeSystemd(ALL_UP)
+
+    def failing():
+        checks = [*supervise.check_units("iggy", run=systemd),
+                  supervise._check("engine:progress", "fail", "9 unread", piece="engine")]
+        return [c["name"] for c in supervise.respect_holds(checks) if c["status"] == "fail"]
+
+    supervise.control("down", "iggy", "engine", run=systemd, out=lambda _: None)
+    assert supervise.held() == {"engine"} and failing() == []
+    systemd.states["rat-producers.service"] = "failed"
+    assert failing() == ["service:producers"], "only the held piece is exempt"
+    systemd.states["rat-producers.service"] = "active"
+    supervise.control("up", "iggy", "engine", run=systemd, out=lambda _: None)
+    assert supervise.held() == set() and failing() == ["engine:progress"]
+    # started behind our back: the hold ends as well
+    supervise.control("down", "iggy", "engine", run=systemd, out=lambda _: None)
+    systemd.states["rat-engine.service"] = "active"
+    assert failing() == ["engine:progress"] and supervise.held() == set()
 
 
 def test_fix_restarts_broker_first_and_respects_the_cooldown(tmp_path):
@@ -236,6 +306,17 @@ def test_health_command_reports_fixes_and_sets_the_exit_code(tmp_path, monkeypat
     monkeypatch.setattr(cli, "_iggy_client", lambda: FakeBroker({}))
     assert main(["health"]) == 0  # warnings (no heartbeat, no checkpoint) do not fail it
     assert "health warn" in capsys.readouterr().out
+
+    # one lost ping is not an outage
+    pings = iter([False, True])
+    monkeypatch.setattr(cli, "_broker_up", lambda: next(pings))
+    assert main(["health", "--fix"]) == 0
+    assert systemd.calls == [("restart", "rat-iggy.service"), ("restart", "rat-engine.service")]
+
+    # a check that crashes is not the same as a check that failed
+    monkeypatch.setattr(cli, "_broker_up", lambda: 1 / 0)
+    assert main(["health"]) == 3
+    assert "ZeroDivisionError" in capsys.readouterr().err
 
 
 def test_engine_commands_are_passed_through(tmp_path, monkeypatch, capsys):

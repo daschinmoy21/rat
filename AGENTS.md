@@ -46,7 +46,7 @@ minute and restarts a piece that is running but stuck.
 
 ```bash
 ./deploy/install.sh --broker iggy --start   # once: install and start the services + watchdog
-uv run rat up | down | restart [piece]      # piece: broker, producers, engine
+uv run rat up | down | restart [piece]      # piece: broker, producers, engine; a piece you take down stays down
 uv run rat health --json                    # exit 1 when a piece is down or stuck
 uv run rat health --fix                     # same, and restart what failed
 uv run rat logs engine -n 100               # journal for one piece (or all)
@@ -60,7 +60,8 @@ uv run rat sql --format jsonl 'SELECT source, count(*) n FROM rat_events GROUP B
 is committing whenever the broker holds unread input; the producer loop has a
 recent heartbeat; and it warns about a source whose poll keeps failing, a DLQ
 that grew, spooled rows, low disk, and plugins that did not load. `fail`
-means a piece needs a restart; `warn` means look, but nothing is restarted.
+means a piece is down, stuck, or keeps exiting; `warn` means look, but nothing
+is restarted. Exit code 3 means the check itself crashed.
 
 Tables: `correlated(entity, a_id, b_id, ts_ms, dt)` and
 `rat_events(event_id, entities, ts_ms, payload, dt, source)` (events without
