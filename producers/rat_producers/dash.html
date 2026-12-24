@@ -98,7 +98,7 @@ footer .label { letter-spacing: .16em; }
 <div class="head">
   <div>
     <h1>rat</h1>
-    <div class="sub">sources → broker → spark → parquet</div>
+    <div class="sub">sources → broker → engine → parquet</div>
   </div>
   <div class="live label"><span id="dot" class="dot"></span><span id="conn">connecting</span><span id="clock"></span></div>
 </div>
@@ -262,11 +262,12 @@ function renderPipeline() {
   const rate = st.rate; const last10 = rate.slice(-10).reduce((a, b) => a + b, 0) / 10;
   const b = st.broker;
   const broker = `<span class="g">└</span> <span class="f">${esc(b.bootstrap)}</span>  ${b.up ? `<span class="good">up</span>` : `<span class="bad">down</span>`}  <span class="m">${b.up ? `${b.topics} topics · ${num(Object.values(st.topics).reduce((a, c) => a + c, 0))} messages read` : esc(b.error || "")}</span>`;
-  const spark = st.spark.length ? st.spark.map((q) => {
+  const engine = st.engine.length ? st.engine.map((q) => {
     const running = q.planned != null && q.planned !== q.committed;
     const fresh = q.committed_ago_ms != null && q.committed_ago_ms < 120000;
-    return `<span class="g">└</span> <span class="f">${esc(q.name).padEnd(14)}</span>  batch ${String(q.committed ?? "-").padStart(5)}  <span class="m">committed ${q.committed_ago_ms == null ? "never" : ago(q.committed_ago_ms) + " ago"}</span>  ${running ? `<span class="f">running #${q.planned}</span>` : fresh ? `<span class="good">active</span>` : `<span class="m">idle</span>`}`;
-  }).join("\n") : `<span class="g">└</span> <span class="m">no checkpoints under ${esc(st.sink_dir)} yet — start rat.Correlate</span>`;
+    const lost = q.kind === "rust" ? `  <span class="${q.late_dropped || q.rejected ? "bad" : "m"}">late ${num(q.late_dropped)} · rejected ${num(q.rejected)}</span>` : "";
+    return `<span class="g">└</span> <span class="f">${esc(q.name).padEnd(14)}</span>  batch ${String(q.committed ?? "-").padStart(5)}  <span class="m">committed ${q.committed_ago_ms == null ? "never" : ago(q.committed_ago_ms) + " ago"}</span>  ${running ? `<span class="f">running #${q.planned}</span>` : fresh ? `<span class="good">active</span>` : `<span class="m">idle</span>`}${lost}`;
+  }).join("\n") : `<span class="g">└</span> <span class="m">no checkpoints under ${esc(st.sink_dir)} yet — start rat-rs consume (legacy: rat.Correlate)</span>`;
   const sinkTotal = Object.values(st.sinks).reduce((a, s) => a + s.bytes, 0) || 1;
   const sinks = Object.entries(st.sinks).map(([k, s]) =>
     `<span class="g">└</span> <span class="f">${k.padEnd(12)}</span>  ${num(s.rows).padStart(7)} rows  ${bytes(s.bytes).padStart(10)}  ${bar(s.bytes / sinkTotal)}`).join("\n");
@@ -275,7 +276,7 @@ function renderPipeline() {
   <section><div class="label">sources</div><div class="tree">${src || '<span class="m">no plugins loaded</span>'}</div></section>
   <section><div class="label">broker</div><div class="tree">${broker}
 <span class="g">└</span> <span class="spark">${sparkline(rate)}</span>  <span class="m">last 60s · ${last10.toFixed(1)} msg/s</span></div></section>
-  <section><div class="label">spark</div><div class="tree">${spark}</div></section>
+  <section><div class="label">engine</div><div class="tree">${engine}</div></section>
   <section><div class="label">parquet · ${esc(st.sink_dir)}</div><div class="tree">${sinks}${err}</div></section>`;
 }
 

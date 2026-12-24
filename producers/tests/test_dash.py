@@ -15,6 +15,8 @@ from rat_producers.dash import (
     Store,
     _handler,
     _sync_consumer,
+    engine_progress,
+    rust_progress,
     spark_progress,
     summary,
 )
@@ -212,3 +214,54 @@ def test_http_serves_page_and_snapshot(tmp_path, monkeypatch):
         stop.set()
         server.shutdown()
         server.server_close()
+
+
+def _rust_checkpoint(d, batch=7):
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "LOCK").write_text("")
+    (d / "checkpoint.json").write_text(json.dumps({
+        "version": 1,
+        "fingerprint": {"window_ms": 600_000, "late_policy": "drop",
+                        "dt_zone": "utc", "input": "iggy:rat"},
+        "batch_id": batch,
+        "position": {"iggy": {"offsets": {"events.hn": {"0": 12}}}},
+        "engine": {"max_ts": 1_700_000_600_000, "entries": {},
+                   "counters": {"accepted": 40, "raw_rows": 4, "correlated_rows": 9,
+                                "late_dropped": 3, "unjoinable": 0}},
+        "rejects": {"malformed": 2, "missing_ts_ms": 1},
+        "pending": [],
+    }))
+
+
+def test_rust_progress_reads_checkpoint_in_either_layout(tmp_path):
+    # default CLI layout: $RAT_SINK_DIR/checkpoints/rat-rs/checkpoint.json
+    nested = tmp_path / "nested"
+    _rust_checkpoint(nested / "rat-rs")
+    now_ms = (nested / "rat-rs" / "checkpoint.json").stat().st_mtime * 1000 + 5000
+    [p] = rust_progress(nested, now_ms=now_ms)
+    assert p["name"] == "rat-rs" and p["kind"] == "rust"
+    assert p["committed"] == p["planned"] == 7
+    assert 4000 < p["committed_ago_ms"] < 6000
+    assert p["watermark_ms"] == 1_700_000_000_000
+    assert (p["late_dropped"], p["rejected"], p["correlated_rows"]) == (3, 3, 9)
+    # the engine dir is not also reported as an empty Spark query
+    assert engine_progress(nested, now_ms=now_ms) == [p]
+
+    # systemd layout: RAT_CHECKPOINT_DIR holds checkpoint.json directly
+    flat = tmp_path / "flat"
+    _rust_checkpoint(flat, batch=2)
+    [q] = engine_progress(flat)
+    assert q["name"] == "rat-rs" and q["committed"] == 2
+
+
+def test_engine_progress_keeps_spark_queries_and_survives_bad_json(tmp_path):
+    for log, ids in (("offsets", (0, 1)), ("commits", (0,))):
+        d = tmp_path / "raw" / log
+        d.mkdir(parents=True)
+        for i in ids:
+            (d / str(i)).write_text("v1")
+    (tmp_path / "rat-rs").mkdir()
+    (tmp_path / "rat-rs" / "checkpoint.json").write_text("{half written")
+    [q] = engine_progress(tmp_path)
+    assert q["name"] == "raw" and q["planned"] == 1 and q["committed"] == 0
+    assert engine_progress(tmp_path / "missing") == []
