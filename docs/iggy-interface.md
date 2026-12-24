@@ -35,13 +35,13 @@ podman pull docker.io/apache/iggy:0.9.0        # digest pinned in compose
 #   which is the same as:
 podman-compose -f infra/iggy/compose.yml up -d  # or: docker compose -f ...
 ./scripts/iggy-wait.sh                          # polls GET /ping until "pong" (120 s)
-RAT_BROKER=iggy uv run rat topics               # idempotent stream + topics + DLQs
+uv run rat topics               # idempotent stream + topics + DLQs
 
-RAT_BROKER=iggy uv run rat run                  # producers -> Iggy
-RAT_BROKER=iggy uv run rat status               # broker up, cursors, DLQ depths
-RAT_BROKER=iggy uv run rat dlq --n 5            # DLQ peek with rat.error
-RAT_BROKER=iggy uv run rat dash                 # live view tails events.* from Iggy
-RAT_BROKER=iggy uv run python scripts/fixture.py   # smoke envelopes
+uv run rat run                  # producers -> Iggy
+uv run rat status               # broker up, cursors, DLQ depths
+uv run rat dlq --n 5            # DLQ peek with rat.error
+uv run rat dash                 # live view tails events.* from Iggy
+uv run python scripts/fixture.py   # smoke envelopes
 
 ./scripts/iggy-up.sh --down                     # stop (volume iggy-data kept)
 podman volume rm iggy_iggy-data                 # full reset (name = <project>_iggy-data)
@@ -59,7 +59,7 @@ explicit broker choice is preserved.
 
 | Variable             | Default                 | Meaning                                              |
 | -------------------- | ----------------------- | ---------------------------------------------------- |
-| `RAT_BROKER`         | `kafka`                 | `iggy` selects this backend in the Python producers  |
+| `RAT_BROKER`         | `iggy`                  | this backend; `kafka` selects the legacy JVM stack   |
 | `RAT_IGGY_URL`       | `http://127.0.0.1:3000` | Base URL, no trailing slash                          |
 | `RAT_IGGY_USERNAME`  | `iggy`                  | Login user                                           |
 | `RAT_IGGY_PASSWORD`  | `iggy`                  | Login password                                       |

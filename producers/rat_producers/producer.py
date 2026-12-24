@@ -13,8 +13,8 @@ _BROKER_BACKOFF_S = 60
 
 
 def backend() -> str:
-    """RAT_BROKER: "kafka" (legacy default) or "iggy"."""
-    name = os.environ.get("RAT_BROKER", "kafka").strip().lower()
+    """RAT_BROKER: "iggy" (default, the Rust stack) or "kafka" (legacy JVM stack)."""
+    name = os.environ.get("RAT_BROKER", "iggy").strip().lower()
     if name not in ("kafka", "iggy"):
         raise ValueError(f"RAT_BROKER must be 'kafka' or 'iggy', got {name!r}")
     return name

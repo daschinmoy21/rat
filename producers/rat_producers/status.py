@@ -1,12 +1,12 @@
-"""Ops surface: broker up, cursor freshness, DLQ depth, sink sizes."""
+"""Ops surface: broker up, cursor freshness, DLQ depth, sink sizes.
+
+kafka-python is imported inside the Kafka-only functions, so the Iggy path
+never loads it."""
 
 import json
 import os
 import time
 from datetime import UTC, datetime
-
-from kafka import KafkaConsumer
-from kafka.structs import TopicPartition
 
 STALE_MS = int(os.environ.get("RAT_STALE_MS", str(24 * 3600 * 1000)))
 
@@ -57,6 +57,7 @@ def dlq_topics(app):
 
 def dlq_depths(consumer, topics):
     """Messages sitting in each DLQ topic: end offset minus beginning."""
+    from kafka.structs import TopicPartition
     depths = {}
     for t in topics:
         parts = consumer.partitions_for_topic(t)
@@ -72,6 +73,7 @@ def dlq_depths(consumer, topics):
 
 def peek(consumer, topic, n=5):
     """The last n messages of a topic (roughly — one seek per partition)."""
+    from kafka.structs import TopicPartition
     parts = consumer.partitions_for_topic(topic) or []
     tps = [TopicPartition(topic, p) for p in parts]
     if not tps:
@@ -136,6 +138,7 @@ def human(n: int) -> str:
 
 def broker_ok(bootstrap="localhost:9092"):
     try:
+        from kafka import KafkaConsumer
         c = KafkaConsumer(bootstrap_servers=bootstrap, request_timeout_ms=4000)
         try:
             c.topics()
