@@ -58,8 +58,37 @@ jobs:
       - name: Unit tests (no broker needed)
         run: uv run pytest producers/tests/ -q
 
+  # The JVM stack is still supported (RAT_BROKER=kafka). Its jobs are slow, so
+  # they run when a change touches it, and on manual dispatch with `legacy`.
+  legacy-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCH_LEGACY: ${{ inputs.legacy }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          run=false
+          if [ "$EVENT" = workflow_dispatch ]; then
+            run=$DISPATCH_LEGACY
+          elif ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            # no usable base (new branch, force push): be safe and run them
+            run=true
+          elif git diff --name-only "$BASE...HEAD" | grep -Eq \
+            '^(spark/|hive/|infra/(kafka|hadoop|hive)/|scripts/(smoke|smoke-hive|make-topics)\.sh$|producers/rat_producers/(producer|status)\.py$)'; then
+            run=true
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   scala:
-    if: github.event_name == 'workflow_dispatch' && inputs.legacy
+    needs: [legacy-changes]
+    if: needs.legacy-changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -86,10 +115,10 @@ jobs:
         run: sbt -batch test
 
   e2e:
-    if: github.event_name == 'workflow_dispatch' && inputs.legacy
+    if: needs.legacy-changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [producers, scala]
+    needs: [legacy-changes, producers, scala]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -113,10 +142,10 @@ jobs:
         run: ./scripts/smoke.sh
 
   e2e-hive:
-    if: github.event_name == 'workflow_dispatch' && inputs.legacy
+    if: needs.legacy-changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [producers, scala]
+    needs: [legacy-changes, producers, scala]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5

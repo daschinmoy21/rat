@@ -21,9 +21,6 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import urlparse
 
-from kafka import KafkaConsumer
-from kafka.structs import TopicPartition
-
 from rat_producers.cursor import Cursor
 from rat_producers.status import cursor_rows, sink_sizes
 
@@ -126,6 +123,7 @@ class Feed:
 
 
 def _sync_consumer(consumer, assigned, topics):
+    from kafka.structs import TopicPartition
     tps = {TopicPartition(t, p) for t in topics
            for p in consumer.partitions_for_topic(t) or ()}
     if tps == assigned:
@@ -147,6 +145,7 @@ def consume(feed, bootstrap, stop, refresh_s=10):
     while not stop.is_set():
         consumer = None
         try:
+            from kafka import KafkaConsumer
             consumer = KafkaConsumer(
                 bootstrap_servers=bootstrap, group_id=None,
                 enable_auto_commit=False, auto_offset_reset="earliest",
@@ -254,8 +253,61 @@ def spark_progress(checkpoint_dir, now_ms=None):
     return out
 
 
+def rust_progress(checkpoint_dir, now_ms=None):
+    """rat-rs keeps one atomic checkpoint.json per engine instead of Spark's
+    offsets/ and commits/ logs. It sits in the checkpoint dir itself when
+    RAT_CHECKPOINT_DIR is set (the systemd unit), or in <dir>/rat-rs."""
+    now_ms = time.time() * 1000 if now_ms is None else now_ms
+    out = []
+    root = Path(checkpoint_dir)
+    if not root.is_dir():
+        return out
+    for d in [root, *sorted(p for p in root.iterdir() if p.is_dir())]:
+        path = d / "checkpoint.json"
+        try:
+            cp = json.loads(path.read_text())
+            mtime_ms = path.stat().st_mtime * 1000
+        except (OSError, ValueError):
+            continue
+        if not isinstance(cp, dict):
+            continue
+        engine = cp.get("engine") or {}
+        counters = engine.get("counters") or {}
+        window = (cp.get("fingerprint") or {}).get("window_ms")
+        max_ts = engine.get("max_ts")
+        batch = cp.get("batch_id")
+        out.append({
+            "name": "rat-rs" if d == root else d.name,
+            "kind": "rust",
+            # the checkpoint rename is the commit: nothing is planned ahead of it
+            "planned": batch,
+            "committed": batch,
+            "committed_ago_ms": now_ms - mtime_ms,
+            "watermark_ms": (max_ts - window
+                             if isinstance(max_ts, int) and isinstance(window, int) else None),
+            "accepted": counters.get("accepted", 0),
+            "correlated_rows": counters.get("correlated_rows", 0),
+            "raw_rows": counters.get("raw_rows", 0),
+            "late_dropped": counters.get("late_dropped", 0),
+            "rejected": sum(v for v in (cp.get("rejects") or {}).values()
+                            if isinstance(v, int)),
+        })
+    return out
+
+
+def engine_progress(checkpoint_dir, now_ms=None):
+    """Stream-engine progress for whichever engine wrote the checkpoints:
+    rat-rs, the legacy Spark queries, or both side by side."""
+    rust = rust_progress(checkpoint_dir, now_ms)
+    names = {r["name"] for r in rust}
+    spark = [q for q in spark_progress(checkpoint_dir, now_ms)
+             if q["name"] not in names and (q["planned"] is not None
+                                            or q["committed"] is not None)]
+    return rust + spark
+
+
 class Store:
-    """What Spark has written: newest Parquet rows and totals per sink."""
+    """What the engine has written: newest Parquet rows and totals per sink."""
 
     def __init__(self, sink_dir, checkpoint_dir):
         self.sink_dir = sink_dir
@@ -265,7 +317,7 @@ class Store:
         self.data = {"correlated": [], "events_raw": [],
                      "totals": {"correlated": 0, "events_raw": 0}}
         self.error = None
-        self.spark = []
+        self.engine = []
         self.sizes = {}
         self._sig = None
 
@@ -283,7 +335,7 @@ class Store:
         return total, [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
 
     def refresh(self):
-        self.spark = spark_progress(self.checkpoint_dir)
+        self.engine = engine_progress(self.checkpoint_dir)
         self.sizes = sink_sizes(self.sink_dir)
         try:
             import duckdb
@@ -366,7 +418,7 @@ class Dash:
             "sources": sources,
             "topics": counts,
             "rate": self.feed.rate(),
-            "spark": self.store.spark,
+            "engine": self.store.engine,
             "sinks": {k: {"rows": totals.get(k, 0), "bytes": v}
                       for k, v in self.store.sizes.items()},
             "store_error": self.store.error,

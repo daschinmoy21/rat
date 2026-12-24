@@ -1,8 +1,9 @@
 # Plugin System
 
-The Python plugin API below also works with the Rust stack. Set
-`RAT_BROKER=iggy` and provision topics with `uv run rat topics`. Kafka/Spark
-references and diagrams below describe the original backend; see
+The Python plugin API below is the same on both stacks. The Rust stack (Iggy)
+is the default and a running producer provisions topics for new plugins
+itself; `RAT_BROKER=kafka` selects the original backend. Kafka/Spark
+references and diagrams below describe that original backend; see
 [Rust migration](rust-migration.md) for the new runtime and
 [Python versus Lua](python-vs-lua.md) for the language assessment.
 
@@ -87,8 +88,11 @@ Core loads plugins across multiple tiers. If the same plugin `name` is discovere
 3. **Current Working Directory**: `./plugins/` (if different from repo root)
 4. **System-Wide Directory**: `/var/lib/rat/plugins/`
 5. **User Configuration Directory**: `~/.config/rat/plugins/`
+6. **User Plugin Directory**: `~/rat/plugins/` (or `$RAT_HOME/plugins/`). This is where you add your own sources: `rat plugin new` writes here, and it overrides everything above.
 
-Inspect all active plugins at any time:
+A plugin that fails to load is skipped and reported; it does not stop the others. A running `rat run` notices added, edited or removed plugin files within a few seconds, reloads, and creates the topics for a new plugin (Iggy), so no restart is needed. Pass `--no-reload` to turn that off.
+
+Inspect all active plugins, and any that failed, at any time (`--json` for machine-readable output; the exit code is 1 when a plugin failed):
 
 ```bash
 uv run rat plugins
@@ -346,15 +350,18 @@ def poll(since_ms=None):
     return envelopes
 ```
 
-### Step 5: Provision Topics
-Run the idempotent topic creator:
+### Step 5: Dry-run it
 ```bash
-./scripts/make-topics.sh
+uv run rat plugin check crypto
 ```
-This automatically parses `plugins/crypto/plugin.toml` and creates `events.crypto` and `events.crypto.dlq` in Kafka.
+This loads the plugin and polls it once. Nothing is sent to the broker and the cursor does not move. It reports invalid envelopes against `schema.json`, and warns about the usual mistakes: timestamps not in milliseconds, duplicate or unsorted events, a `source` that differs from the plugin name, and events with no entities (stored raw, never correlated). Add `--json` for a machine-readable report; the exit code is 0 only when the plugin is clean.
 
-### Step 6: Test Single Poll
+`uv run rat plugin new crypto` writes steps 1 to 4 as a working template in `~/rat/plugins/crypto/`.
+
+### Step 6: Go live
+A running producer picks the plugin up on its own. If none is running:
 ```bash
+./scripts/make-topics.sh      # creates events.crypto and events.crypto.dlq
 uv run rat run --once
 uv run rat status
 ```

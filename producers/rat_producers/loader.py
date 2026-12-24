@@ -37,13 +37,29 @@ def load_plugin_dir(app, path: Path):
         spec = importlib.util.spec_from_file_location(
             f"rat_plugin_{manifest['name']}", adapter)
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        mod.register(app)
+        # a register() that fails halfway must not leave its source attached
+        before = (dict(app.sources), dict(app.extractors))
+        try:
+            spec.loader.exec_module(mod)
+            mod.register(app)
+        except BaseException:
+            app.sources, app.extractors = before
+            raise
     app.manifests[manifest["name"]] = manifest
     app.schemas[manifest["name"]] = validator
+    app.plugin_dirs[manifest["name"]] = path
 
 
-def load_all(app, roots):
+def load_all(app, roots, strict=True):
+    """Load every plugin directory under each root. With strict=False a
+    plugin that fails to load is recorded in app.load_errors and skipped, so
+    one broken plugin cannot take the others (or the CLI) down with it."""
     for root in roots:
         for d in sorted(Path(root).glob("*/")):
-            load_plugin_dir(app, d)
+            try:
+                load_plugin_dir(app, d)
+            except Exception as err:
+                if strict:
+                    raise
+                app.load_errors.append(
+                    {"path": str(d), "error": f"{type(err).__name__}: {err}"})

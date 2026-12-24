@@ -270,6 +270,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Consume { common, iggy } => {
             let settings = common.settings()?;
+            let topics = format!("{} !~ {}", iggy.iggy_topic_pattern, iggy.iggy_topic_exclude);
             let cfg = IggyConfig {
                 url: iggy.iggy_url,
                 username: iggy.iggy_username,
@@ -283,7 +284,11 @@ fn run(cli: Cli) -> Result<()> {
                 starting: iggy.starting_offsets,
                 request_timeout: Duration::from_secs(30),
             };
-            let resumed = pipeline::resume(&settings, format!("iggy:{}", iggy.iggy_stream))?;
+            let resumed = pipeline::resume_filtered(
+                &settings,
+                format!("iggy:{}", iggy.iggy_stream),
+                Some(topics),
+            )?;
             let mut source = IggySource::open(cfg, &resumed.position)?;
             eprintln!(
                 "rat-rs: consuming iggy stream {:?} into {} (checkpoint {})",

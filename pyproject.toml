@@ -1,7 +1,7 @@
 [project]
 name = "rat"
 version = "0.1.0"
-description = "Kafka → Spark Structured Streaming → Hive/HDFS"
+description = "Python source plugins → Apache Iggy → Rust correlation engine → Parquet"
 requires-python = ">=3.12"
 dependencies = [
   "rat-producers",

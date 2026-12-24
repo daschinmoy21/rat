@@ -101,10 +101,12 @@ esac
 echo "fixture timestamp: $TS"
 
 echo "== correlate (bounded run) =="
+# Ctrl-C after 7 minutes, force-kill 15 s later if that did not work. Two
+# timeouts, not --kill-after: the uutils one in Ubuntu 26.04 kills at once.
 rc=0
 (cd spark && RAT_SINK_DIR="$SINK_DIR" RAT_BOOTSTRAP="$BOOTSTRAP" \
   RAT_STARTING_OFFSETS=earliest RAT_TRIGGER="2 seconds" \
-  timeout --signal=INT --kill-after=15 420 $PREFIX sbt -batch "runMain rat.Correlate") || rc=$?
+  timeout --signal=KILL 435 timeout --signal=INT 420 $PREFIX sbt -batch "runMain rat.Correlate") || rc=$?
 case "$rc" in
   0|124|130|143) ;;  # clean stop and the expected timeout/INT exits
   *) echo "Correlate failed rc=$rc" >&2; exit "$rc" ;;

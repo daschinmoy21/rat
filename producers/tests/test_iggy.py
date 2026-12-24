@@ -106,6 +106,8 @@ def test_config_from_env_defaults_and_overrides():
 
 def test_backend_selection(monkeypatch):
     monkeypatch.delenv("RAT_BROKER", raising=False)
+    assert producer.backend() == "iggy"
+    monkeypatch.setenv("RAT_BROKER", "Kafka")
     assert producer.backend() == "kafka"
     monkeypatch.setenv("RAT_BROKER", "Iggy")
     assert producer.backend() == "iggy"
@@ -305,7 +307,7 @@ def test_cli_status_iggy_down(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_topics_refuses_on_kafka_backend(monkeypatch, capsys):
-    monkeypatch.delenv("RAT_BROKER", raising=False)
+    monkeypatch.setenv("RAT_BROKER", "kafka")
     assert cli.provision_topics(_cli_app()) == 1
     assert "make-topics.sh" in capsys.readouterr().out
 

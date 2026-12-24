@@ -1,14 +1,14 @@
 #!/bin/sh
 # Create the topics the plugins declare, plus a DLQ per source. Idempotent.
-# Run from the repo root or anywhere — it finds its own way. Requires the
-# kafka container from infra/kafka/compose.yml.
+# Run from the repo root or anywhere — it finds its own way. Iggy by default;
+# RAT_BROKER=kafka needs the kafka container from infra/kafka/compose.yml.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
-# RAT_BROKER=iggy: provision the Iggy stream/topics over HTTP instead
-# (docs/iggy-interface.md). Same plugin manifests, same retention defaults.
-case "${RAT_BROKER:-kafka}" in
+# Iggy: provision the stream/topics over HTTP (docs/iggy-interface.md). Same
+# plugin manifests and retention defaults as the Kafka branch below.
+case "${RAT_BROKER:-iggy}" in
   iggy|Iggy|IGGY)
     cd "$ROOT"
     exec uv run rat topics --wait "${RAT_IGGY_WAIT_S:-60}" ;;

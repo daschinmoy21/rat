@@ -55,8 +55,23 @@ else
 fi
 echo "Broker: $BROKER (RAT_BROKER in $ENV_FILE)"
 
+# The Rust stack's data paths, written once so the services, the watchdog and
+# `rat status/health/dash` in a shell all read the same place. Existing
+# values are kept.
+if [ "$BROKER" = "iggy" ]; then
+  for kv in \
+    "RAT_SINK_DIR=$HOME/.local/share/rat/sink" \
+    "RAT_CHECKPOINT_DIR=$HOME/.local/share/rat/sink/checkpoints" \
+    "RAT_CURSOR_DB=$HOME/.local/state/rat/cursors.db"; do
+    if ! grep -q "^${kv%%=*}=" "$ENV_FILE"; then
+      echo "$kv" >> "$ENV_FILE"
+      echo "Appended $kv to $ENV_FILE"
+    fi
+  done
+fi
+
 echo "Installing user units to $TARGET_DIR..."
-for u in "$ROOT"/deploy/systemd/user/*.service; do
+for u in "$ROOT"/deploy/systemd/user/*.service "$ROOT"/deploy/systemd/user/*.timer; do
   [ -f "$u" ] || continue
   cp -f "$u" "$TARGET_DIR/"
   echo "  Installed $(basename "$u")"
@@ -80,10 +95,13 @@ if command -v systemctl >/dev/null 2>&1; then
     echo "Enabling and starting producers and the stream job..."
     # shellcheck disable=SC2086
     systemctl --user enable --now $APP_UNITS
-    echo "All rat services started. Check status with: systemctl --user status 'rat-*'"
+    echo "Enabling the watchdog (rat health --fix, every minute)..."
+    systemctl --user enable --now rat-health.timer
+    echo "All rat services started. Check them with: uv run rat health"
   else
     echo "Units installed. To enable and start:"
     echo "  systemctl --user enable --now $INFRA_UNITS"
     echo "  systemctl --user enable --now $APP_UNITS"
+    echo "  systemctl --user enable --now rat-health.timer"
   fi
 fi

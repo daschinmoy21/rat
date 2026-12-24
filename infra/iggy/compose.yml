@@ -6,6 +6,8 @@ services:
   iggy:
     image: docker.io/apache/iggy:0.9.0@sha256:85c9f88ceb41ffa3f9b291372e7aaec9c99fb4fdbd4279b7e2037ad2eb8b884e
     container_name: rat-iggy
+    # A broker that crashes comes back on its own; a deliberate stop stays down.
+    restart: on-failure
     # io_uring + thread-per-core: the server needs these to start in a container.
     cap_add:
       - SYS_NICE

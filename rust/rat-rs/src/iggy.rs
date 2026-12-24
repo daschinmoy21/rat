@@ -8,12 +8,16 @@
 //! * `GET /streams/{stream}/topics/{topic}/messages?consumer_id=&partition_id=&kind=offset&value=&count=&auto_commit=false`
 //!   -> `{partition_id,current_offset,count,messages:[{header:{offset,..},payload:<base64>,..}]}`
 //!
+//! Partitions are merged by event time (`ts_ms`), each from a small
+//! read-ahead buffer, so a backlog is replayed in roughly the order it was
+//! produced instead of one partition at a time.
+//!
 //! Offsets live in the rat-rs checkpoint, committed in the same atomic step
 //! as the Parquet output. Server-side consumer offsets are never read or
 //! written (`auto_commit=false`), so replay and restart semantics do not
 //! depend on the broker.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -89,9 +93,30 @@ struct Inner {
     include: Regex,
     exclude: Option<Regex>,
     token: Option<String>,
+    /// Next offset to hand to the pipeline, per topic and partition. This is
+    /// what gets checkpointed; read-ahead in `lanes` is never part of it.
     offsets: BTreeMap<String, BTreeMap<u32, u64>>,
+    lanes: BTreeMap<LaneKey, Lane>,
     first_run: bool,
     stats: IggyStats,
+}
+
+/// (topic, partition id)
+type LaneKey = (String, u32);
+
+/// One partition's read-ahead: polled but not yet handed to the pipeline.
+struct Lane {
+    /// Next offset to poll from the broker (past everything in `buf`).
+    next_fetch: u64,
+    /// End offset (exclusive) as of the last topic refresh.
+    end: u64,
+    buf: VecDeque<Buffered>,
+}
+
+struct Buffered {
+    offset: u64,
+    ts: i64,
+    payload: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -199,6 +224,7 @@ impl IggySource {
                 exclude,
                 token: None,
                 offsets,
+                lanes: BTreeMap::new(),
                 first_run,
                 stats: IggyStats::default(),
             },
@@ -324,8 +350,9 @@ impl Inner {
             .collect();
         topics.sort();
 
-        // (topic, partition, next offset, end offset exclusive)
-        let mut work: Vec<(String, u32, u64, u64)> = Vec::new();
+        // Refresh every lane's end offset; lanes keep their read-ahead buffer
+        // between fetches.
+        let mut seen: Vec<LaneKey> = Vec::new();
         for topic in &topics {
             let url = self
                 .url(&["streams", &self.cfg.stream, "topics", topic])
@@ -338,9 +365,7 @@ impl Inner {
             let first_run = self.first_run;
             let starting = self.cfg.starting;
             let known = self.offsets.entry(topic.clone()).or_default();
-            let mut partitions = details.partitions;
-            partitions.sort_by_key(|p| p.id);
-            for p in partitions {
+            for p in details.partitions {
                 let end = if p.messages_count == 0 {
                     0
                 } else {
@@ -352,74 +377,135 @@ impl Inner {
                     (true, Starting::Latest) => end,
                     _ => 0,
                 });
-                if next < end {
-                    work.push((topic.clone(), p.id, next, end));
-                }
+                let key = (topic.clone(), p.id);
+                let lane = self.lanes.entry(key.clone()).or_insert_with(|| Lane {
+                    next_fetch: next,
+                    end,
+                    buf: VecDeque::new(),
+                });
+                lane.end = end;
+                seen.push(key);
             }
         }
         self.first_run = false;
+        self.lanes.retain(|key, _| seen.contains(key));
 
+        // Merge the lanes by event time. Draining one partition to its end
+        // before the next would push the watermark to "now" and make the whole
+        // backlog of every other partition late; reading in ts_ms order keeps
+        // a catch-up equivalent to having consumed the records as they arrived.
         let mut records = Vec::new();
-        for (topic, partition, mut next, end) in work {
-            while next < end && records.len() < max {
-                let want = (max - records.len())
-                    .min(self.cfg.poll_count as usize)
-                    .max(1);
-                let url = self
-                    .url(&["streams", &self.cfg.stream, "topics", &topic, "messages"])
-                    .map_err(HttpError::Other)?;
-                let query = [
-                    ("consumer_id", self.cfg.consumer_id.clone()),
-                    ("partition_id", partition.to_string()),
-                    ("kind", "offset".to_owned()),
-                    ("value", next.to_string()),
-                    ("count", want.to_string()),
-                    ("auto_commit", "false".to_owned()),
-                ];
-                self.stats.polls += 1;
-                let polled: Polled = match self.get(url, &query).await {
-                    Ok(p) => p,
-                    Err(HttpError::NotFound) => break,
-                    Err(e) => {
-                        if records.is_empty() {
-                            return Err(e);
-                        }
-                        // Keep what was read: its offsets are already recorded.
-                        if let HttpError::Other(err) = e {
-                            eprintln!("rat-rs: iggy poll {topic}/{partition} failed: {err:#}");
-                        }
+        while records.len() < max {
+            let empty: Vec<LaneKey> = self
+                .lanes
+                .iter()
+                .filter(|(_, lane)| lane.buf.is_empty() && lane.next_fetch < lane.end)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in empty {
+                match self.refill(&key).await {
+                    Ok(()) => {}
+                    Err(e) if records.is_empty() => return Err(e),
+                    Err(HttpError::Other(err)) => {
+                        // Keep what was merged: its offsets are already recorded.
+                        eprintln!("rat-rs: iggy poll {}/{} failed: {err:#}", key.0, key.1);
                         self.stats.errors += 1;
                         return Ok(records);
                     }
-                };
-                if polled.messages.is_empty() {
-                    break;
-                }
-                for message in polled.messages {
-                    let offset = message.header.offset;
-                    if offset < next {
-                        continue;
-                    }
-                    if offset > next {
-                        self.stats.offset_gaps += offset - next;
-                    }
-                    let payload = STANDARD.decode(message.payload.as_bytes()).map_err(|e| {
-                        HttpError::Other(anyhow!("message payload is not base64: {e}"))
-                    })?;
-                    records.push(payload);
-                    next = offset + 1;
-                    self.stats.messages += 1;
-                    if let Some(parts) = self.offsets.get_mut(&topic) {
-                        parts.insert(partition, next);
-                    }
+                    Err(_) => return Ok(records),
                 }
             }
-            if records.len() >= max {
+            let Some(key) = self
+                .lanes
+                .iter()
+                .filter_map(|(key, lane)| lane.buf.front().map(|head| (head.ts, key)))
+                .min()
+                .map(|(_, key)| key.clone())
+            else {
                 break;
-            }
+            };
+            let Some(message) = self.lanes.get_mut(&key).and_then(|l| l.buf.pop_front()) else {
+                break;
+            };
+            records.push(message.payload);
+            self.stats.messages += 1;
+            self.offsets
+                .entry(key.0)
+                .or_default()
+                .insert(key.1, message.offset + 1);
         }
         Ok(records)
     }
+
+    /// Read the next poll of one lane into its buffer. A lane that returns
+    /// nothing is treated as caught up until the next fetch refreshes its end.
+    async fn refill(&mut self, key: &LaneKey) -> Result<(), HttpError> {
+        let Some(mut next) = self.lanes.get(key).map(|lane| lane.next_fetch) else {
+            return Ok(());
+        };
+        let (topic, partition) = key;
+        let url = self
+            .url(&["streams", &self.cfg.stream, "topics", topic, "messages"])
+            .map_err(HttpError::Other)?;
+        let query = [
+            ("consumer_id", self.cfg.consumer_id.clone()),
+            ("partition_id", partition.to_string()),
+            ("kind", "offset".to_owned()),
+            ("value", next.to_string()),
+            ("count", self.cfg.poll_count.max(1).to_string()),
+            ("auto_commit", "false".to_owned()),
+        ];
+        self.stats.polls += 1;
+        let polled: Polled = match self.get(url, &query).await {
+            Ok(p) => p,
+            Err(HttpError::NotFound) => Polled {
+                messages: Vec::new(),
+            },
+            Err(e) => return Err(e),
+        };
+        let mut buffered = Vec::with_capacity(polled.messages.len());
+        for message in polled.messages {
+            let offset = message.header.offset;
+            if offset < next {
+                continue;
+            }
+            if offset > next {
+                self.stats.offset_gaps += offset - next;
+            }
+            let payload = STANDARD
+                .decode(message.payload.as_bytes())
+                .map_err(|e| HttpError::Other(anyhow!("message payload is not base64: {e}")))?;
+            buffered.push(Buffered {
+                offset,
+                ts: event_time(&payload),
+                payload,
+            });
+            next = offset + 1;
+        }
+        if let Some(lane) = self.lanes.get_mut(key) {
+            if buffered.is_empty() {
+                lane.end = lane.next_fetch;
+            } else {
+                lane.next_fetch = next;
+                lane.buf.extend(buffered);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `ts_ms` of an envelope, for ordering only. Anything the engine would
+/// reject sorts first so it is handed over (and counted) straight away.
+fn event_time(payload: &[u8]) -> i64 {
+    #[derive(Deserialize)]
+    struct Peek {
+        ts_ms: Option<serde_json::Value>,
+    }
+    serde_json::from_slice::<Peek>(payload)
+        .ok()
+        .and_then(|peek| peek.ts_ms)
+        .and_then(|ts| ts.as_i64())
+        .unwrap_or(i64::MIN)
 }
 
 impl Source for IggySource {
@@ -441,7 +527,9 @@ impl Source for IggySource {
                 // An invalid response can arrive after part of a poll has
                 // been decoded. No records are handed to the pipeline on
                 // error, so none of those offset changes may be committed.
+                // The read-ahead is dropped with them and polled again.
                 self.inner.offsets.clone_from(&previous_offsets);
+                self.inner.lanes.clear();
                 self.inner.first_run = previous_first_run;
             }
             match result {

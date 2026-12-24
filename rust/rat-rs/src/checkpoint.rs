@@ -40,6 +40,23 @@ pub struct Fingerprint {
     pub dt_zone: DtZone,
     /// `file:<canonical path>` or `iggy:<stream>`.
     pub input: String,
+    /// Topic selection of an Iggy input (`<include> !~ <exclude>`). Widening
+    /// it mid-stream would replay the newly matched topics from offset 0 into
+    /// a watermark that has long passed them. `None` for file inputs and for
+    /// checkpoints written before this field existed, which match anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics: Option<String>,
+}
+
+impl Fingerprint {
+    /// True when a checkpoint written with `self` may be resumed with `now`.
+    fn accepts(&self, now: &Fingerprint) -> bool {
+        self.window_ms == now.window_ms
+            && self.late_policy == now.late_policy
+            && self.dt_zone == now.dt_zone
+            && self.input == now.input
+            && (self.topics.is_none() || self.topics == now.topics)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,7 +133,7 @@ impl Store {
                         cp.version
                     );
                 }
-                if &cp.fingerprint != fingerprint {
+                if !cp.fingerprint.accepts(fingerprint) {
                     bail!(
                         "checkpoint {} was written with different settings\n  stored: {:?}\n  now:    {:?}\nuse a new RAT_CHECKPOINT_DIR + RAT_SINK_DIR, or --reset",
                         path.display(),

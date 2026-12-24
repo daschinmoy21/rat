@@ -3,7 +3,7 @@
   "required": ["title"],
   "properties": {
     "title": {"type": "string"},
-    "url": {"type": "string"},
-    "score": {"type": "integer"}
+    "url": {"type": ["string", "null"]},
+    "score": {"type": ["integer", "null"]}
   }
 }

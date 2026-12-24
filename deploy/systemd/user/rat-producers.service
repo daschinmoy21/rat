@@ -1,7 +1,7 @@
 [Unit]
-Description=rat producers (plugin sources -> Kafka or Iggy, per RAT_BROKER)
+Description=rat producers (plugin sources -> Iggy or Kafka, per RAT_BROKER)
 # Broker-neutral: install.sh enables the broker unit matching RAT_BROKER in
-# ~/.config/rat/env (kafka by default, iggy for the Rust stack).
+# ~/.config/rat/env (iggy by default, kafka for the legacy JVM stack).
 After=rat-kafka.service rat-iggy.service network-online.target
 
 [Service]

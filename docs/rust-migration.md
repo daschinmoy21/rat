@@ -16,9 +16,8 @@ uv sync --frozen
 CARGO_BUILD_JOBS=2 cargo build --locked --release -p rat-rs
 ./scripts/iggy-up.sh
 
-# Export these in each terminal. The CLI defaults to /tmp/rat, which is
+# Export this in each terminal. The CLI defaults to /tmp/rat, which is
 # convenient for experiments but unsuitable for durable deployment.
-export RAT_BROKER=iggy
 export RAT_SINK_DIR="$HOME/.local/share/rat/sink"
 
 # Terminal 1. Start before the producers: new consumers default to latest.
@@ -40,8 +39,8 @@ its volume.
 
 The HTTP client and broker wire format are documented in
 [iggy-interface.md](iggy-interface.md). Iggy is not Kafka protocol compatible;
-pointing a Kafka client at its ports does not work. The Python CLI retains
-Kafka as its compatibility default, so explicitly set `RAT_BROKER=iggy`.
+pointing a Kafka client at its ports does not work. Iggy is the default
+broker for the Python CLI; set `RAT_BROKER=kafka` for the legacy stack.
 Topic provisioning explicitly requires persisted durability. Older Iggy
 topics created with the default `replicated` policy are refused; choose a
 new `RAT_IGGY_STREAM` rather than deleting data to get past that check.
@@ -88,8 +87,8 @@ replicated policy is insufficient to survive a process crash before flush.
 The producer checks the persisted durability attestation before treating a
 send as acknowledged.
 Never delete a checkpoint and resume into an existing populated sink. Do
-not share a sink between engines or reuse checkpoints with another broker,
-input or topic filter. Do not alter a replay file while resuming it. There
+not share a sink between engines or reuse checkpoints with another broker
+or input; a changed topic filter is refused at start. Do not alter a replay file while resuming it. There
 is no migration of Spark state-store or Kafka offsets: start the Rust stack
 with a fresh sink/checkpoint and explicitly choose where ingestion begins.
 Retained Kafka messages need a deliberate export/replay into Iggy; changing
@@ -111,9 +110,22 @@ After building the release binary:
 
 ```bash
 ./deploy/install.sh --broker iggy --start
-systemctl --user status rat-iggy rat-producers rat-engine
-journalctl --user -u rat-engine -f
+uv run rat health            # every piece, and whether it is doing its job
+uv run rat logs engine -f
+uv run rat down              # and: rat up, rat restart [broker|producers|engine]
 ```
+
+systemd is the supervisor: it starts each piece and restarts one that
+crashes, and the broker container restarts itself on failure. What systemd
+cannot see is a piece that is running but stuck, so `rat-health.timer` runs
+`rat health --fix` every minute. It restarts the engine when the broker holds
+unread input and no batch has committed for two minutes, the producers when
+their loop heartbeat is over ten minutes old, and anything that is down. A
+piece is restarted at most once per five minutes. Problems that a restart
+would not fix (a source whose API is failing, a growing DLQ, low disk) are
+reported as warnings only. The installer writes the sink, checkpoint and
+cursor paths to `~/.config/rat/env`, and `rat` reads that file, so commands
+typed in a shell look at the same data as the services.
 
 The installer defaults new configurations to Iggy, while preserving an
 existing `RAT_BROKER` setting unless `--broker` overrides it. Installing the
