@@ -226,6 +226,33 @@ fn changed_settings_or_missing_checkpoint_are_refused() {
 }
 
 #[test]
+fn changed_topic_selection_is_refused_but_older_checkpoints_adopt_it() {
+    let tmp = TempDir::new().unwrap();
+    let s = settings(tmp.path(), 10);
+    let input = gen_file(tmp.path(), &messy_opts(20));
+    // A checkpoint without a topic selection (file input, or written before
+    // the field existed) accepts one and records it.
+    process(&s, &input).unwrap();
+    let name = format!("file:{}", input.display());
+    let topics = |t: &str| Some(t.to_owned());
+    drop(pipeline::resume_filtered(&s, name.clone(), topics("a")).unwrap());
+    process(&s, &input).unwrap();
+    assert_eq!(read_checkpoint(&s).fingerprint.topics, None);
+
+    let iggy = TempDir::new().unwrap();
+    let s = settings(iggy.path(), 10);
+    let first = pipeline::resume_filtered(&s, "iggy:rat".into(), topics("a")).unwrap();
+    let mut done = FileSource::open(&input, &Position::Start, false).unwrap();
+    pipeline::run(&s, first, &mut done).unwrap();
+    assert_eq!(read_checkpoint(&s).fingerprint.topics, topics("a"));
+    assert!(pipeline::resume_filtered(&s, "iggy:rat".into(), topics("a")).is_ok());
+    let err = pipeline::resume_filtered(&s, "iggy:rat".into(), topics("b"))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("different settings"), "{err:#}");
+}
+
+#[test]
 fn truncated_input_is_refused() {
     let tmp = TempDir::new().unwrap();
     let input = gen_file(tmp.path(), &messy_opts(200));
@@ -653,6 +680,61 @@ fn iggy_source_reads_all_partitions_skips_dlq_and_resumes_from_checkpoint() {
 
     let d = digest::compute(&s.sink_dir).unwrap();
     assert_eq!(d.correlated_rows, 6);
+    assert_eq!(d.correlated_duplicates, 0);
+}
+
+#[test]
+fn iggy_backlog_is_merged_by_event_time_not_drained_per_partition() {
+    // An hour of history in two topics x two partitions, far longer than the
+    // watermark. Draining partition by partition would advance the watermark
+    // to the end of the first one and drop nearly everything else as late.
+    let t0 = 1_700_000_000_000i64;
+    let step = 6_000i64;
+    let n = 600i64;
+    let mut topics: BTreeMap<&str, Vec<Vec<Vec<u8>>>> = BTreeMap::new();
+    for source in ["hn", "rss"] {
+        let mut partitions = vec![Vec::new(), Vec::new()];
+        for i in 0..n {
+            let entity = format!("E{}", i % 7);
+            partitions[(i % 2) as usize].push(line(
+                &format!("{source}:{i}"),
+                source,
+                &entity,
+                t0 + i * step,
+            ));
+        }
+        topics.insert(source, partitions);
+    }
+    let mock = Arc::new(Mutex::new(MockIggy::default()));
+    {
+        let mut m = mock.lock().unwrap();
+        for (source, partitions) in topics {
+            m.topics.insert(format!("events.{source}"), partitions);
+        }
+    }
+    let url = serve(mock);
+    let tmp = TempDir::new().unwrap();
+    let s = settings(tmp.path(), 50);
+    assert!(
+        s.window_ms < n * step / 4,
+        "backlog must outlast the window"
+    );
+
+    // Every hn/rss pair on the same entity within the window, by brute force.
+    let mut expected = 0u64;
+    for a in 0..n {
+        for b in 0..n {
+            if a % 7 == b % 7 && ((a - b) * step).abs() <= s.window_ms {
+                expected += 1;
+            }
+        }
+    }
+    let result = consume(&s, &url, Starting::Earliest);
+    assert_eq!(result.records_read, 2 * n as u64);
+    assert_eq!(result.late_dropped, 0);
+    assert_eq!(result.correlated_rows, expected);
+    let d = digest::compute(&s.sink_dir).unwrap();
+    assert_eq!(d.correlated_rows, expected);
     assert_eq!(d.correlated_duplicates, 0);
 }
 

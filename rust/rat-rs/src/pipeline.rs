@@ -78,14 +78,29 @@ pub struct Resumed {
 }
 
 pub fn resume(settings: &Settings, input: String) -> Result<Resumed> {
+    resume_filtered(settings, input, None)
+}
+
+/// [`resume`] for an input with a topic selection, which then becomes part of
+/// the checkpoint fingerprint.
+pub fn resume_filtered(
+    settings: &Settings,
+    input: String,
+    topics: Option<String>,
+) -> Result<Resumed> {
     let fingerprint = Fingerprint {
         window_ms: settings.window_ms,
         late_policy: settings.late_policy,
         dt_zone: settings.dt_zone,
         input,
+        topics,
     };
-    let (store, existing) =
+    let (store, mut existing) =
         Store::open(&settings.checkpoint_dir, &settings.sink_dir, &fingerprint)?;
+    if let Some(checkpoint) = existing.as_mut() {
+        // Adopt the topic selection into checkpoints that predate it.
+        checkpoint.fingerprint = fingerprint.clone();
+    }
     let checkpoint = existing.unwrap_or_else(|| Checkpoint {
         version: FORMAT_VERSION,
         fingerprint,

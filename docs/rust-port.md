@@ -63,10 +63,20 @@ equals what Spark produces in any batching. `RAT_LATE_POLICY=keep` turns off
 late-dropping and eviction, giving the exact batch join for any input at the
 cost of unbounded state.
 
-Across several Iggy partitions or topics, "input order" means the order the
-consumer read them: topics by name, partitions by id, in polls of up to
-`RAT_BATCH_MAX`. That order is not global event-time order, which is equally
-true of Spark reading Kafka partitions.
+Across several Iggy partitions or topics, the consumer **merges by event
+time**: it keeps a read-ahead of up to `RAT_IGGY_POLL_COUNT` messages per
+partition and always hands over the buffered record with the smallest `ts_ms`
+next. A backlog (a first start with `earliest`, or a restart after downtime)
+is therefore replayed in roughly the order it was produced. Draining one
+partition to its end before the next would move the watermark to the end of
+the first partition and drop the backlog of every other one as late. Spark
+avoids that by advancing the watermark only between micro-batches; the merge
+is how the per-record watermark gets the same result. Only handed-over
+offsets are checkpointed, never the read-ahead.
+
+The merge orders partitions against each other. It does not reorder records
+inside one partition, so a record more than `RAT_WATERMARK` older than one
+already read from the same or another partition is still late.
 
 ### Input parsing (Spark `from_json` PERMISSIVE parity)
 
@@ -115,7 +125,7 @@ fixture has none of these records.
 * **Restart refusals instead of silent duplication.** `rat-rs` refuses to
   start in each of these cases:
   * the checkpoint was written with a different watermark, late policy, dt
-    zone, or input;
+    zone, input, or Iggy topic selection (pattern and exclude);
   * the sink holds data but there is no checkpoint;
   * the input file is shorter than the committed offset;
   * another process holds the checkpoint lock (`flock` on `LOCK`).
@@ -173,8 +183,9 @@ cargo test -p rat-rs --no-default-features   # without DataFusion: much faster t
   * SQL counts and partition columns, with stray tmp files invisible;
   * against an in-process Iggy HTTP mock: all partitions read, DLQ and
     non-matching topics skipped, re-login after a 401, u128 message ids,
-    resume from the checkpoint, `latest` applied only on the first run, and
-    a new topic read from earliest.
+    resume from the checkpoint, `latest` applied only on the first run, a
+    new topic read from earliest, and an hour-long backlog across topics and
+    partitions correlated in full with nothing dropped as late.
 * Unit tests cover envelope parsing, interval parsing, path escaping, and `dt`.
 
 Not covered by these unit tests: a real Iggy server (`scripts/smoke-rust.sh`
