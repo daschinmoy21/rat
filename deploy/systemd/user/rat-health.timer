@@ -1,0 +1,12 @@
+[Unit]
+Description=rat watchdog, every minute
+
+[Timer]
+# Give the stack time to come up before the first check.
+OnBootSec=3min
+OnActiveSec=3min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

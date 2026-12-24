@@ -28,8 +28,8 @@ Fix the machine if that fails.
 | Python lib | `uv add`, commit `uv.lock` |
 | Legacy Spark lib | `spark/build.sbt` (3.5.3 / 2.13.14), `nix develop .#legacy` |
 | Tool pins | `flake.nix` and `mise.toml` together |
-| Topics | `plugins/*/plugin.toml` + `RAT_BROKER=iggy uv run rat topics` |
-| Ops | `rat status` (broker, cursors, DLQ depth, sinks) · `rat dlq [--topic T] [--n N]` |
+| Topics | `plugins/*/plugin.toml` + `uv run rat topics` (a running producer does this itself) |
+| Ops | `rat up/down/restart/logs` · `rat health [--fix]` · `rat status` · `rat dlq [--topic T] [--n N]` (all take `--json`) |
 | Docs | `docs/` |
 
 RSS **feed** = config. New **kind** of source (HN, stocks, IMAP) = plugin.
@@ -48,7 +48,7 @@ submitting. `scripts/smoke-rust.sh` exercises a real Iggy broker, restart
 recovery and DataFusion queries; fake-server tests alone cannot verify the
 published broker image.
 
-Run `./scripts/iggy-up.sh`, then `RAT_BROKER=iggy uv run rat run --once` to
-emit live events. Start `target/release/rat-rs consume` before emitting, or
+Run `./scripts/iggy-up.sh`, then `uv run rat run --once` to
+emit live events (`uv run rat plugin check <name>` to try one plugin without sending). Start `target/release/rat-rs consume` before emitting, or
 use `RAT_STARTING_OFFSETS=earliest` with a fresh checkpoint. The original
 Kafka/Spark smoke scripts and runbooks remain available for legacy users.

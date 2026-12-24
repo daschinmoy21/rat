@@ -1,0 +1,15 @@
+[Unit]
+Description=rat watchdog (rat health --fix: restart pieces that are down or stuck)
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/rat/env
+# Same paths as rat-engine and rat-producers, so the checks read their state.
+Environment=RAT_SINK_DIR=%h/.local/share/rat/sink
+Environment=RAT_CHECKPOINT_DIR=%h/.local/share/rat/sink/checkpoints
+Environment=RAT_CURSOR_DB=%h/.local/state/rat/cursors.db
+# Exit 1 means a check failed; the restart has already been attempted, and
+# the journal keeps the report either way.
+SuccessExitStatus=1
+ExecStart=/bin/sh -c 'ROOT="$${RAT_ROOT:-%h/rat}"; cd "$$ROOT" && exec "$$ROOT/scripts/run-in-nix.sh" uv run rat health --fix'
